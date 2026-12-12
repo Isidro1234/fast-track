@@ -18,7 +18,7 @@ const merc = (lat, lng) => {
   return { x: (lng + 180) / 360, y: 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI) };
 };
 
-export function createMap(container, { theme = 'dark', center, tileUrl, onPick, reducedMotion = false } = {}) {
+export function createMap(container, { theme = 'dark', center, tileUrl, onPick, reducedMotion = false, markerBoost = theme === 'warm' ? 1.7 : 1 } = {}) {
   const T = THEMES[theme] || THEMES.dark;
   const W = () => container.clientWidth || 800, H = () => container.clientHeight || 600;
 
@@ -52,7 +52,7 @@ export function createMap(container, { theme = 'dark', center, tileUrl, onPick, 
   /* ground + tiles */
   const ground = new THREE.Mesh(track(new THREE.PlaneGeometry(800, 800)), track(new THREE.MeshStandardMaterial({ color: T.ground, roughness: 1 })));
   ground.rotation.x = -Math.PI / 2; ground.position.y = -0.03; ground.receiveShadow = true; scene.add(ground);
-  const Z = 11, R = 3, n = 2 ** Z;
+  const Z = 11, R = 4, n = 2 ** Z;
   const loader = new THREE.TextureLoader(); loader.setCrossOrigin('anonymous');
   const tileGeo = track(new THREE.PlaneGeometry(S / n, S / n));
   const cx = Math.floor(origin.x * n), cy = Math.floor(origin.y * n);
@@ -226,7 +226,7 @@ export function createMap(container, { theme = 'dark', center, tileUrl, onPick, 
     markerScale = THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) / 42, 0.3, 3);
     for (const g of [...layers.bank.children, ...layers.pantries.children, ...layers.user.children]) {
       const sel = g.userData.selected;
-      const s = markerScale * (g.userData.base || 1) * (sel ? 1.45 : 1);
+      const s = markerScale * markerBoost * (g.userData.base || 1) * (sel ? 1.45 : 1);
       g.scale.setScalar(s);
       if (g.userData.ring) g.userData.ring.material.opacity = sel ? 0.6 + 0.4 * Math.sin(t * 5) : 0.85;
     }

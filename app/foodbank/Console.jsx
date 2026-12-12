@@ -1,5 +1,6 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import Header from '../components/Header';
 import Map3D from '../components/Map3D';
 import FoodThumb from '../components/FoodThumb';
@@ -14,13 +15,15 @@ import { fmtDate, fmtTime, fmtMin, fmtLbs, fmtDaysLeft, band, ACTION_LABEL, STAT
 const STATUS_COLORS = { ok: 0x5fe0b5, tight: 0xf5b44a }; // same as src/three/scene.js (kept here so three.js loads lazily)
 
 const EXPORTS_KEY = 'fasttrack_exports_v2';
-const CONFIRM_KEY = 'fasttrack_confirmed_v2';
+const SHARED_KEY = 'fasttrack_shared_v3';
 const SAMPLE_FILES = ['p1_inventory_on_hand.csv', 'shared_partners.csv', 'shared_distribution_calendar.csv', 'p1_store_pickups_week.csv'];
 const FILTERS = [['urgent', 'Urgent'], ['all', 'All food'], ['cold', 'Cold chain'], ['fallback', 'Needs a fallback']];
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full: ignore */ } };
+const canShare = (plan) => plan && (plan.allocations.length > 0 || plan.nearby.length > 0);
 
-export default function Console() {
+export default function Console({ staff }) {
+  const router = useRouter();
   const [exp, setExp] = useState({});
   const [unknownFiles, setUnknownFiles] = useState([]);
   const [model, setModel] = useState(null);
@@ -29,18 +32,19 @@ export default function Console() {
   const [filter, setFilter] = useState('urgent');
   const [sel, setSel] = useState(null); // {type:'food'|'pantry', id}
   const [ai, setAi] = useState({});
-  const [confirmed, setConfirmed] = useState({});
+  const [shared, setShared] = useState({}); // `${asOf}|${foodId}` → { at }
+  const [sync, setSync] = useState(null); // { ok, text }
   const [hasSample, setHasSample] = useState(false);
-  const [published, setPublished] = useState(null);
   const [map, setMap] = useState(null);
   const [drag, setDrag] = useState(false);
   const fileInput = useRef(null);
+  const dirty = useRef(false);
 
-  /* restore last session's exports + confirmations */
+  /* restore last session's exports + shared foods */
   useEffect(() => {
     const saved = load(EXPORTS_KEY, null);
     if (saved) readExportFiles(Object.entries(saved).map(([name, content]) => ({ name, content }))).then(({ found }) => setExp(found));
-    setConfirmed(load(CONFIRM_KEY, {}));
+    setShared(load(SHARED_KEY, {}));
     fetch('/sample/shared_partners.csv', { method: 'HEAD' }).then((r) => setHasSample(r.ok)).catch(() => {});
   }, []);
 
@@ -83,9 +87,15 @@ export default function Console() {
   }, [hasSample]);
   const clearAll = () => { setExp({}); setModel(null); setSel(null); save(EXPORTS_KEY, null); };
 
+  const signOut = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    router.replace('/login'); router.refresh();
+  };
+
   const partnersById = useMemo(() => Object.fromEntries((model?.partners || []).map((p) => [p.id, p])), [model]);
   const foodsById = useMemo(() => Object.fromEntries((model?.foods || []).map((f) => [f.id, f])), [model]);
-  const confirmKey = (id) => `${model?.asOf}|${id}`;
+  const shareKey = (id) => `${model?.asOf}|${id}`;
+  const isShared = (id) => !!shared[shareKey(id)];
 
   const shown = useMemo(() => {
     const foods = model?.foods || [];
@@ -96,18 +106,49 @@ export default function Console() {
     return foods;
   }, [model, filter]);
 
+  const sharedIds = useMemo(() => (model ? model.foods.filter((f) => shared[`${model.asOf}|${f.id}`] && canShare(model.plans[f.id])).map((f) => f.id) : []), [model, shared]);
+
   const kpis = useMemo(() => {
     if (!model) return null;
     const plans = Object.values(model.plans);
     const urgent = model.foods.filter((f) => f.daysLeft >= 0 && f.daysLeft <= 3);
     const placed = plans.reduce((s, p) => s + p.allocations.reduce((a, x) => a + x.lbs, 0), 0);
+    const sharedPantries = new Set(sharedIds.flatMap((id) => [...model.plans[id].allocations, ...model.plans[id].nearby].map((a) => a.partnerId)));
     return {
       urgentLbs: urgent.reduce((s, f) => s + f.lbs, 0), urgentCount: urgent.length,
       placed, partners: new Set(plans.flatMap((p) => p.allocations.map((a) => a.partnerId))).size,
       fallback: plans.filter((p) => /nearby|fertilizer|review/.test(p.action)).length,
-      confirmed: Object.keys(confirmed).filter((k) => k.startsWith(`${model.asOf}|`)).length,
+      shared: sharedIds.length, sharedPantries: sharedPantries.size,
     };
-  }, [model, confirmed]);
+  }, [model, sharedIds]);
+
+  /* Keep the public "Find food" map in sync with the foods staff added. Only after a staff action. */
+  useEffect(() => {
+    if (!model || !dirty.current) return;
+    dirty.current = false;
+    const plans = Object.fromEntries(sharedIds.map((id) => [id, model.plans[id]]));
+    const snap = communitySnapshot(model.foods, model.partners, plans, model.coords, model.asOf, { foodBank: FOOD_BANK });
+    save('fasttrack_snapshot_v2', snap);
+    setSync({ ok: true, text: 'Updating Find food…' });
+    fetch('/api/snapshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(snap) })
+      .then(async (r) => {
+        if (r.status === 401) { setSync({ ok: false, text: 'Your session ended. Sign in again.' }); router.replace('/login'); return; }
+        const j = await r.json().catch(() => ({}));
+        setSync(r.ok ? { ok: true, text: `Live on Find food: ${j.pantries} ${j.pantries === 1 ? 'pantry' : 'pantries'}.` } : { ok: false, text: j.error || 'Couldn’t update Find food.' });
+      })
+      .catch(() => setSync({ ok: false, text: 'Server unreachable. Saved in this browser only.' }));
+  }, [sharedIds, model, router]);
+
+  const toggleShare = (food) => {
+    const key = shareKey(food.id);
+    dirty.current = true;
+    setShared((s) => {
+      const next = { ...s };
+      if (next[key]) delete next[key]; else next[key] = { at: new Date().toISOString(), by: staff };
+      save(SHARED_KEY, next);
+      return next;
+    });
+  };
 
   /* AI second opinion for the selected food */
   const selFood = sel?.type === 'food' ? foodsById[sel.id] : null;
@@ -159,15 +200,18 @@ export default function Console() {
     } else { map.setRoutes([]); map.select(null); }
   }, [map, model, selFood, selPartner]);
 
-  /* camera */
+  /* camera (after the layout settles, since the map resizes when the detail panel opens) */
   useEffect(() => {
     if (!map || !model) return;
-    if (selPartner) map.flyTo(model.coords[selPartner.id], 14);
-    else if (selFood) {
-      const plan = model.plans[selFood.id];
-      const pts = [FOOD_BANK, ...[...plan.allocations, ...plan.nearby].map((a) => model.coords[a.partnerId])];
-      if (pts.length > 1) map.fitTo(pts); else map.flyTo(FOOD_BANK, 20);
-    } else map.fitTo([FOOD_BANK, ...Object.values(model.coords)], 1.05);
+    const t = setTimeout(() => {
+      if (selPartner) map.flyTo(model.coords[selPartner.id], 14);
+      else if (selFood) {
+        const plan = model.plans[selFood.id];
+        const pts = [FOOD_BANK, ...[...plan.allocations, ...plan.nearby].map((a) => model.coords[a.partnerId])];
+        if (pts.length > 1) map.fitTo(pts); else map.flyTo(FOOD_BANK, 20);
+      } else map.fitTo([FOOD_BANK, ...Object.values(model.coords)], 1.05);
+    }, 60);
+    return () => clearTimeout(t);
   }, [map, model, selFood, selPartner]);
 
   const onPick = useCallback((p) => {
@@ -176,164 +220,141 @@ export default function Console() {
     else if (p.type === 'foodbank') setSel(null);
   }, []);
 
-  const toggleConfirm = (food, plan) => {
-    const key = confirmKey(food.id);
-    setConfirmed((c) => {
-      const next = { ...c };
-      if (next[key]) delete next[key];
-      else next[key] = { at: new Date().toISOString(), partnerIds: [...plan.allocations, ...plan.nearby].map((a) => a.partnerId) };
-      save(CONFIRM_KEY, next);
-      return next;
-    });
-  };
-
-  const publish = async () => {
-    const confirmedPlans = Object.fromEntries(Object.entries(model.plans).filter(([id]) => confirmed[confirmKey(id)]));
-    const snap = communitySnapshot(model.foods, model.partners, confirmedPlans, model.coords, model.asOf, { foodBank: FOOD_BANK });
-    save('fasttrack_snapshot_v2', snap);
-    const send = (token) => fetch('/api/snapshot', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { 'x-publish-token': token } : {}) }, body: JSON.stringify(snap) });
-    try {
-      let token = sessionStorage.getItem('fasttrack_publish_token') || '';
-      let r = await send(token);
-      if (r.status === 401) {
-        token = window.prompt('Enter the staff publish token') || '';
-        if (!token) return;
-        r = await send(token);
-        if (r.ok) sessionStorage.setItem('fasttrack_publish_token', token);
-      }
-      const j = await r.json();
-      setPublished(r.ok ? { ok: true, text: `Published ${j.pantries} `+(j.pantries === 1 ? 'pantry' : 'pantries')+` to the community page.` } : { ok: false, text: j.error || 'Publishing failed.' });
-    } catch {
-      setPublished({ ok: true, text: 'Saved in this browser (the server could not be reached).' });
-    }
-  };
-
   const missing = READY_KINDS.filter((k) => !exp[k]);
+  const detailOpen = !!(model && (selFood || selPartner));
+  const loadedCount = Object.keys(exp).length;
 
   return (
     <div className="console theme-dark">
       <Header variant="dark" active="foodbank">
         {model && <span className="asof">Exports as of <strong>{fmtDate(model.asOf)}</strong></span>}
+        <span className="staff" title={staff}>{staff}</span>
+        <button className="btn btn-ghost btn-sm" onClick={signOut}>Sign out</button>
       </Header>
 
-      <div className="console-map">
-        <Map3D theme="dark" center={FOOD_BANK} tileUrl={config.tileUrl} onPick={onPick} onReady={setMap}
-          label="3D map of the food bank and its partner pantries. The same information is in the side panels." />
-      </div>
-
-      {/* export bar */}
-      <section
-        className={`glass upload ${drag ? 'drag' : ''}`}
-        aria-label="Add exports"
-        onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); addFiles(e.dataTransfer.files); }}
-      >
-        <div className="upload-main">
-          <span className="upload-icon" aria-hidden="true">⤒</span>
-          <div>
-            <strong>{model ? 'Exports loaded' : 'Add the warehouse exports'}</strong>
-            <span className="muted"> {model ? 'Drop newer CSVs any time to refresh.' : 'Drop CSV files here: inventory, partners and distribution calendar.'}</span>
-          </div>
-          <input ref={fileInput} type="file" accept=".csv,text/csv" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
-          <button className="btn btn-mint" onClick={() => fileInput.current?.click()}>Choose files</button>
-          {hasSample && !model && <button className="btn btn-ghost" onClick={loadSample}>Load sample exports</button>}
-          {Object.keys(exp).length > 0 && <button className="btn btn-ghost" onClick={clearAll}>Clear</button>}
-        </div>
-        <ul className="chips" aria-label="Export files">
-          {Object.entries(EXPORT_KINDS).map(([k, info]) => (
-            <li key={k} className={`chip ${exp[k] ? 'chip-on' : ''}`} title={exp[k]?.name || info.file}>
-              <span aria-hidden="true">{exp[k] ? '✓' : '○'}</span> {info.label}{exp[k] ? ` · ${exp[k].rows.length} rows` : ''}
-            </li>
-          ))}
-          {unknownFiles.map((n) => <li key={n} className="chip chip-bad">Not recognised: {n}</li>)}
-        </ul>
-        {(busy || error) && <p className={error ? 'note-bad' : 'muted'} role="status">{error || busy}</p>}
-      </section>
-
-      {/* food cards */}
-      <section className="glass panel-left" aria-label="Food received">
-        <div className="panel-head">
-          <h2>Food received</h2>
-          {model && <span className="muted">{model.foods.length} items · {model.nonFood} non-food pallets set aside</span>}
-        </div>
-        {model ? (
-          <>
-            <div className="seg seg-small" role="tablist" aria-label="Filter food">
-              {FILTERS.map(([id, label]) => (
-                <button key={id} role="tab" aria-selected={filter === id} className={filter === id ? 'on' : ''} onClick={() => setFilter(id)}>{label}</button>
-              ))}
+      <div className="console-toolbar">
+        {/* export bar */}
+        <section
+          className={`glass upload ${drag ? 'drag' : ''} ${model ? 'upload-compact' : ''}`}
+          aria-label="Add exports"
+          onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+          onDragLeave={() => setDrag(false)}
+          onDrop={(e) => { e.preventDefault(); setDrag(false); addFiles(e.dataTransfer.files); }}
+        >
+          <div className="upload-main">
+            <span className="upload-icon" aria-hidden="true">⤒</span>
+            <div className="upload-text">
+              <strong>{model ? `${loadedCount} exports loaded` : 'Add the warehouse exports'}</strong>
+              <span className="muted">{model ? 'Drop newer CSVs here to refresh.' : 'Drop the CSV files here: inventory, partners and distribution calendar.'}</span>
             </div>
-            <ul className="food-list">
-              {shown.map((f) => {
-                const plan = model.plans[f.id];
-                const isSel = selFood?.id === f.id;
-                return (
-                  <li key={f.id}>
-                    <button className={`food-card ${isSel ? 'sel' : ''}`} onClick={() => setSel(isSel ? null : { type: 'food', id: f.id })} aria-pressed={isSel}>
-                      <FoodThumb food={f} size={52} />
-                      <span className="food-main">
-                        <span className="food-name">{f.name}</span>
-                        <span className="food-meta">{fmtLbs(f.lbs)} · {STORAGE_ICON[f.storage]} {f.storage}{f.tefap ? ' · TEFAP' : ''}</span>
-                        <Dots days={f.daysLeft} />
-                      </span>
-                      <span className="food-side">
-                        <span className={`pill pill-${band(f.daysLeft)}`}>{fmtDaysLeft(f.daysLeft)}</span>
-                        <span className="food-action">{ACTION_LABEL[plan.action]}</span>
-                        {confirmed[confirmKey(f.id)] && <span className="pill pill-fresh">Confirmed</span>}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-              {!shown.length && <li className="muted empty">Nothing in this view.</li>}
-            </ul>
-          </>
-        ) : (
-          <div className="empty-hero">
-            <p>Once the exports are added, every food pallet appears here with its shelf life, and the partner pantries appear on the map.</p>
-            <ol className="steps">
-              <li><b>Add exports</b> from the warehouse system (read-only; nothing is written back).</li>
-              <li><b>Pick a food</b> to see the recommended route.</li>
-              <li><b>Click a pantry</b> to see what it needs and what will last the trip.</li>
-              <li><b>Confirm</b> the routes you agree with and publish pick-up info to the community page.</li>
-            </ol>
-            {!!missing.length && Object.keys(exp).length > 0 && <p className="note-bad">Still needed: {missing.map((k) => EXPORT_KINDS[k].label).join(', ')}.</p>}
+            <input ref={fileInput} type="file" accept=".csv,text/csv" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+            <button className={`btn ${model ? 'btn-ghost btn-sm' : 'btn-mint'}`} onClick={() => fileInput.current?.click()}>{model ? 'Replace files' : 'Choose files'}</button>
+            {hasSample && !model && <button className="btn btn-ghost" onClick={loadSample}>Load sample exports</button>}
+            {loadedCount > 0 && <button className="btn btn-ghost btn-sm" onClick={clearAll}>Clear</button>}
           </div>
-        )}
-      </section>
-
-      {/* KPI strip */}
-      {kpis && (
-        <section className="kpis" aria-label="Summary">
-          <Kpi label="Near-date food (≤3 days)" value={fmtLbs(kpis.urgentLbs)} chip={`${kpis.urgentCount} items`} />
-          <Kpi label="Placed with partners" value={fmtLbs(kpis.placed)} chip={`${kpis.partners} pantries`} />
-          <Kpi label="Need a fallback" value={kpis.fallback} chip="nearby or compost" tone="amber" />
-          <div className="kpi kpi-action">
-            <span className="kpi-label">Confirmed routes</span>
-            <span className="kpi-value">{kpis.confirmed}</span>
-            <button className="btn btn-mint btn-sm" onClick={publish} disabled={!kpis.confirmed}>Publish to community</button>
-            {published && <span className={published.ok ? 'muted' : 'note-bad'} role="status">{published.text}</span>}
-          </div>
+          <ul className="chips" aria-label="Export files">
+            {Object.entries(EXPORT_KINDS).map(([k, info]) => (
+              <li key={k} className={`chip ${exp[k] ? 'chip-on' : ''}`} title={exp[k]?.name || info.file}>
+                <span aria-hidden="true">{exp[k] ? '✓' : '○'}</span> {info.label}{exp[k] ? ` · ${exp[k].rows.length}` : ''}
+              </li>
+            ))}
+            {unknownFiles.map((n) => <li key={n} className="chip chip-bad">Not recognised: {n}</li>)}
+          </ul>
+          {(busy || error) && <p className={error ? 'note-bad' : 'muted'} role="status">{error || busy}</p>}
         </section>
-      )}
 
-      {/* detail */}
-      {model && (selFood || selPartner) && (
-        <aside className="glass panel-right" aria-label="Details">
-          <button className="close" onClick={() => setSel(null)} aria-label="Close details">×</button>
-          {selFood && <FoodDetail food={selFood} plan={model.plans[selFood.id]} partnersById={partnersById} ai={ai[selFood.id]}
-            confirmed={!!confirmed[confirmKey(selFood.id)]} onConfirm={() => toggleConfirm(selFood, model.plans[selFood.id])}
-            onPartner={(id) => setSel({ type: 'pantry', id })} />}
-          {selPartner && <PartnerDetail partner={selPartner} model={model} onFood={(id) => setSel({ type: 'food', id })} />}
-        </aside>
-      )}
+        {kpis && (
+          <section className="kpis" aria-label="Summary">
+            <Kpi label="Near-date food (≤3 days)" value={fmtLbs(kpis.urgentLbs)} chip={`${kpis.urgentCount} items`} />
+            <Kpi label="Placed with partners" value={fmtLbs(kpis.placed)} chip={`${kpis.partners} pantries`} />
+            <Kpi label="Need a fallback" value={kpis.fallback} chip="nearby or compost" tone="amber" />
+            <div className="kpi">
+              <span className="kpi-label">On Find food</span>
+              <span className="kpi-value">{kpis.shared}</span>
+              <span className="kpi-row">
+                <span className="kpi-chip">{kpis.sharedPantries} {kpis.sharedPantries === 1 ? 'pantry' : 'pantries'}</span>
+                <a className="kpi-link" href="/" target="_blank" rel="noreferrer">View ↗</a>
+              </span>
+            </div>
+          </section>
+        )}
+      </div>
+      {sync && <p className={`sync ${sync.ok ? '' : 'note-bad'}`} role="status">{sync.text}</p>}
 
-      <div className="legend glass" aria-hidden="true">
-        <span><i style={{ background: '#5fe0b5' }} /> Recommended</span>
-        <span><i style={{ background: '#f5b44a' }} /> Same-day nearby</span>
-        <span><i style={{ background: '#ef6f5e' }} /> Would expire first</span>
-        <span><i style={{ background: '#9aa3a6' }} /> Other pantry</span>
+      <div className={`console-body ${detailOpen ? 'with-detail' : ''}`}>
+        {/* food cards */}
+        <section className="glass panel-left" aria-label="Food received">
+          <div className="panel-head">
+            <h2>Food received</h2>
+            {model && <span className="muted">{model.foods.length} items · {model.nonFood} non-food pallets set aside</span>}
+          </div>
+          {model ? (
+            <>
+              <div className="seg seg-small" role="tablist" aria-label="Filter food">
+                {FILTERS.map(([id, label]) => (
+                  <button key={id} role="tab" aria-selected={filter === id} className={filter === id ? 'on' : ''} onClick={() => setFilter(id)}>{label}</button>
+                ))}
+              </div>
+              <ul className="food-list">
+                {shown.map((f) => {
+                  const plan = model.plans[f.id];
+                  const isSel = selFood?.id === f.id;
+                  return (
+                    <li key={f.id}>
+                      <button className={`food-card ${isSel ? 'sel' : ''}`} onClick={() => setSel(isSel ? null : { type: 'food', id: f.id })} aria-pressed={isSel}>
+                        <FoodThumb food={f} size={52} />
+                        <span className="food-main">
+                          <span className="food-name">{f.name}</span>
+                          <span className="food-meta">{fmtLbs(f.lbs)} · {STORAGE_ICON[f.storage]} {f.storage}{f.tefap ? ' · TEFAP' : ''}</span>
+                          <Dots days={f.daysLeft} />
+                        </span>
+                        <span className="food-side">
+                          <span className={`pill pill-${band(f.daysLeft)}`}>{fmtDaysLeft(f.daysLeft)}</span>
+                          {isShared(f.id) && canShare(plan)
+                            ? <span className="pill pill-shared">On Find food</span>
+                            : <span className="food-action">{ACTION_LABEL[plan.action]}</span>}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+                {!shown.length && <li className="muted empty">Nothing in this view.</li>}
+              </ul>
+            </>
+          ) : (
+            <div className="empty-hero">
+              <p>Once the exports are added, every food pallet appears here with its shelf life, and the partner pantries appear on the map.</p>
+              <ol className="steps">
+                <li><b>Add exports</b> from the warehouse system (read-only; nothing is written back).</li>
+                <li><b>Pick a food</b> to see the recommended route.</li>
+                <li><b>Click a pantry</b> to see what it needs and what will last the trip.</li>
+                <li><b>Add to Find food</b> to put the food on the public map at those pantries.</li>
+              </ol>
+              {!!missing.length && loadedCount > 0 && <p className="note-bad">Still needed: {missing.map((k) => EXPORT_KINDS[k].label).join(', ')}.</p>}
+            </div>
+          )}
+        </section>
+
+        <div className="console-map">
+          <Map3D theme="dark" center={FOOD_BANK} tileUrl={config.tileUrl} onPick={onPick} onReady={setMap}
+            label="3D map of the food bank and its partner pantries. The same information is in the side panels." />
+          <div className="legend" aria-hidden="true">
+            <span><i style={{ background: '#5fe0b5' }} /> Recommended</span>
+            <span><i style={{ background: '#f5b44a' }} /> Same-day nearby</span>
+            <span><i style={{ background: '#ef6f5e' }} /> Would expire first</span>
+            <span><i style={{ background: '#9aa3a6' }} /> Other pantry</span>
+          </div>
+        </div>
+
+        {detailOpen && (
+          <aside className="glass panel-right" aria-label="Details">
+            <button className="close" onClick={() => setSel(null)} aria-label="Close details">×</button>
+            {selFood && <FoodDetail food={selFood} plan={model.plans[selFood.id]} partnersById={partnersById} ai={ai[selFood.id]}
+              shared={isShared(selFood.id)} onShare={() => toggleShare(selFood)}
+              onPartner={(id) => setSel({ type: 'pantry', id })} />}
+            {selPartner && <PartnerDetail partner={selPartner} model={model} onFood={(id) => setSel({ type: 'food', id })} />}
+          </aside>
+        )}
       </div>
     </div>
   );
@@ -359,7 +380,7 @@ function Dots({ days }) {
   );
 }
 
-function FoodDetail({ food, plan, partnersById, ai, confirmed, onConfirm, onPartner }) {
+function FoodDetail({ food, plan, partnersById, ai, shared, onShare, onPartner }) {
   const name = (id) => partnersById[id]?.name || id;
   const aiPicks = ai && ai !== 'loading' ? ai.partnerIds : null;
   const allocs = aiPicks ? [...plan.allocations].sort((a, b) => idx(aiPicks, a.partnerId) - idx(aiPicks, b.partnerId)) : plan.allocations;
@@ -428,10 +449,23 @@ function FoodDetail({ food, plan, partnersById, ai, confirmed, onConfirm, onPart
         {plan.cautions.map((c) => <p key={c} className="caution">⚠ {c}</p>)}
       </div>
 
-      {(plan.allocations.length > 0 || plan.nearby.length > 0) && (
-        <button className={`btn ${confirmed ? 'btn-ghost' : 'btn-mint'} btn-block`} onClick={onConfirm}>
-          {confirmed ? 'Confirmed · undo' : 'Confirm this route'}
-        </button>
+      {canShare(plan) ? (
+        shared ? (
+          <div className="shared-box" role="status">
+            <span>✓ On the <b>Find food</b> map at {plan.allocations.length + plan.nearby.length} {plan.allocations.length + plan.nearby.length === 1 ? 'pantry' : 'pantries'}</span>
+            <span className="shared-actions">
+              <a className="link" href="/" target="_blank" rel="noreferrer">View ↗</a>
+              <button className="btn btn-ghost btn-sm" onClick={onShare}>Remove</button>
+            </span>
+          </div>
+        ) : (
+          <>
+            <button className="btn btn-mint btn-block" onClick={onShare}>＋ Add to Find food</button>
+            <p className="fineprint">Confirms this route and shows the food on the public Find food map at {plan.allocations.length + plan.nearby.length === 1 ? 'this pantry' : 'these pantries'}, with hand-out dates. No amounts or internal notes are shared.</p>
+          </>
+        )
+      ) : (
+        <p className="muted share-none">No pantry can hand this out in time, so it can’t go on Find food.</p>
       )}
       <p className="fineprint">A recommendation only. Staff make the food-safety call and the final decision on where it goes.</p>
 

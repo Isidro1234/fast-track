@@ -3,7 +3,7 @@
 Near-date food, routed in time. Built for the Montgomery County Food Bank hackathon brief:
 *"route near-date pallets to partners"*.
 
-- **Food bank console** (`/foodbank`):
+- **Food bank console** (`/foodbank`, staff sign-in at `/login`):
   - Drop in the warehouse CSV exports. Partner pantries appear on a 3D map.
   - Every food received gets a card with its shelf life.
   - Clicking a food shows the **recommended route**: which pantries can hand it out before it
@@ -11,7 +11,7 @@ Near-date food, routed in time. Built for the Montgomery County Food Bank hackat
   - If no pantry can take it in time, the app suggests a same-day offer to pantries near the
     food bank, or a composting/fertilizer method.
   - Clicking a pantry shows what it needs and which foods would last the trip.
-  - Staff confirm routes and publish pick-up info.
+  - **Add to Find food** puts a food on the public map at the recommended pantries; **Remove** takes it off.
 - **Community page** (`/`, no login): enter a town, ZIP or address and see nearby pantries
   with food to pick up, on a 3D map, with hand-out dates and times.
 
@@ -23,13 +23,14 @@ The brief's rules are built in:
 ## Run it
 ```bash
 npm install
-cp .env.example .env.local   # optional: add GEMINI_API_KEY for AI ranking
+cp .env.example .env.local   # add STAFF_ACCOUNTS + AUTH_SECRET; optional GEMINI_API_KEY
 npm run dev                  # http://localhost:3000
 npm test
 npm run build
 ```
-Without any keys the app still works, using rules-only recommendations and an in-memory
-community snapshot.
+Without any keys the app still works in development: the demo staff login is
+`staff@foodbank.demo` / `fasttrack-demo`, recommendations are rules-only, and the community
+snapshot is kept in memory. In production, `STAFF_ACCOUNTS` and `AUTH_SECRET` are required.
 
 ## Export formats
 The console detects each CSV by its columns:

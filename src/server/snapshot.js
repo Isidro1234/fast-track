@@ -44,10 +44,10 @@ export async function readSnapshot(env = {}, fetchImpl = fetch) {
 }
 
 /**
+ * Caller (the route) must already have checked the staff session.
  * @returns {Promise<{status:number, body:object}>}
  */
-export async function writeSnapshot(body, token, env = {}, fetchImpl = fetch) {
-  if (env.PUBLISH_TOKEN && token !== env.PUBLISH_TOKEN) return { status: 401, body: { error: 'Publishing needs the staff publish token.' } };
+export async function writeSnapshot(body, env = {}, fetchImpl = fetch) {
   const clean = sanitizeSnapshot(body);
   if (!clean) return { status: 400, body: { error: 'Snapshot must have a pantries list.' } };
   if (JSON.stringify(clean).length > MAX_BYTES) return { status: 413, body: { error: 'Snapshot too large' } };

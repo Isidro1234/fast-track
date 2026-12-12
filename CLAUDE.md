@@ -7,7 +7,7 @@ Next.js 16, so check `node_modules/next/dist/docs/` before using a Next API you'
 **FastTrack** helps a food bank (built for Montgomery County Food Bank, Conroe TX) get
 **near-date food** to partner pantries before it expires. It has two halves:
 
-1. **Food bank console** (`/foodbank`): staff drop in the warehouse **CSV exports**.
+1. **Food bank console** (`/foodbank`, **staff login required** via `/login`): staff drop in the warehouse **CSV exports**.
    - The app reads:
      - the food received (pallet inventory with shelf life)
      - the partner pantries
@@ -22,7 +22,9 @@ Next.js 16, so check `node_modules/next/dist/docs/` before using a Next API you'
      - what it needs (households at its next distribution, storage)
      - how long the drive is
      - whether each near-date food would expire before it's handed out
-   - Staff **confirm** routes, then **publish** pick-up info to the community page.
+   - **Add to Find food** (button in the food's detail panel) confirms that route and puts the food on the
+     public map at those pantries. The public snapshot is re-published automatically whenever staff add
+     or remove a food. **Remove** takes it off again.
 2. **Community page** (`/`, public, no login): anyone enters a town/ZIP/address (or uses their
    location) and sees a warm 3D map plus a list of nearby pantries with food to pick up,
    showing the next hand-out date and time and the foods available.
@@ -36,6 +38,7 @@ The brief's constraints are product rules:
 ```bash
 npm install
 npm run dev        # http://localhost:3000  (/foodbank?sample=1 auto-loads sample exports if present)
+                   # dev without STAFF_ACCOUNTS: demo login staff@foodbank.demo / fasttrack-demo
 npm test           # Vitest unit tests (jsdom)
 npm run build      # production build; run before saying a change is done
 npm start          # serve the production build
@@ -89,10 +92,19 @@ Details that matter:
   - Load both with dynamic `import()` only (browser).
   - Always `dispose()` on unmount.
   - Model geometries/materials are shared caches: never dispose them per scene.
+- **Auth:** `src/server/auth.js`.
+  - Staff accounts come from `STAFF_ACCOUNTS`.
+  - The session is an HMAC-signed `ft_session` cookie (HttpOnly, SameSite=Lax, 12 h) signed with `AUTH_SECRET`.
+  - Login is rate-limited per IP.
+  - `app/foodbank/page.js` and `app/login/page.js` check the session on the **server**
+    (`await cookies()`) and `redirect()`.
+  - `/api/gemini` and `POST /api/snapshot` return 401 without a session.
+  - The demo account only exists when `NODE_ENV !== 'production'` and `STAFF_ACCOUNTS` is empty.
+  - Production refuses to sign sessions without `AUTH_SECRET`.
 - **Server (`src/server/*`, never import from browser code):**
   - `gemini.js`: `proxyGemini`, `originAllowed`
   - `snapshot.js`: sanitise/read/write the community snapshot (memory, or Supabase REST if configured)
-  - Routes: `app/api/gemini/route.js`, `app/api/snapshot/route.js`
+  - Routes: `app/api/gemini/route.js`, `app/api/snapshot/route.js`, `app/api/auth/{login,logout}/route.js`
 
 ## Recommendation rules (keep tests in sync when changing)
 - **Food safety:**
@@ -115,15 +127,17 @@ Details that matter:
 
 ## Environment variables
 All are documented in `.env.example`; local values go in `.env.local` (git-ignored).
-- **Server-only:** `GEMINI_API_KEY`, `GEMINI_MODEL`, `ALLOWED_ORIGIN`, `PUBLISH_TOKEN`, `SUPABASE_URL`,
+- **Server-only:** `GEMINI_API_KEY`, `GEMINI_MODEL`, `ALLOWED_ORIGIN`, `STAFF_ACCOUNTS`, `AUTH_SECRET`, `SUPABASE_URL`,
   `SUPABASE_SERVICE_ROLE_KEY`. Read only in `app/api/*` / `src/server/*`.
 - **Public:** `NEXT_PUBLIC_*`, read **only** through `src/config.js`. Reference
   `process.env.NEXT_PUBLIC_X` literally there, because Next inlines them at build time.
 - **Never** put a secret in a `NEXT_PUBLIC_` variable. Never commit `.env.local` or `public/sample/`.
 
 ## Rules that matter
-- **Staff make the final decision.** Recommendations are shown, then confirmed by a button; only
-  confirmed routes are published.
+- **Staff make the final decision.** Recommendations are only shown. A food reaches the public map
+  only when signed-in staff press **Add to Find food**.
+- **Console layout:** a header, a toolbar (exports + KPI cards), then a grid body
+  (food list | map | details). Panels never float over each other. Keep new UI inside that grid.
 - **Community page shows only public, aggregated info:** pantry name/type/town, approximate location,
   next hand-out, food names and "good until" dates. No pounds, inventory or internal notes.
   `sanitizeSnapshot` enforces this server-side.
@@ -148,5 +162,6 @@ All are documented in `.env.example`; local values go in `.env.local` (git-ignor
 ## Known limitations (don't "fix" by accident)
 - Pantry locations are ZIP-level approximations.
 - The in-memory snapshot resets on server restart unless Supabase is configured.
-- Confirmations live in the browser's localStorage.
+- Which foods are on Find food is remembered in the staff browser's localStorage (`fasttrack_shared_v3`).
+- Staff accounts live in an env var (fine for a pilot). Use a real identity provider for wider rollout.
 - Public OSRM/Nominatim/OSM tiles are for light use only.

@@ -75,8 +75,8 @@ export default function Community() {
 
   useEffect(() => {
     if (!map) return;
-    if (me) map.fitTo([me, ...pantries.slice(0, 4)], 1.3);
-    else if (pantries.length) map.fitTo(pantries, 1.15);
+    if (me) map.fitTo([me, ...pantries.slice(0, 4)], 1.6);
+    else if (pantries.length) map.fitTo([snap?.foodBank || FOOD_BANK, ...pantries], 1.6);
     else map.flyTo(snap?.foodBank || FOOD_BANK, 45);
   }, [map, me, pantries]);
 

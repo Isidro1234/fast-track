@@ -55,21 +55,20 @@ describe('snapshot store', () => {
   });
   it('stores in memory and reads it back', async () => {
     expect(await readSnapshot({})).toBeNull();
-    const r = await writeSnapshot(snap, '', {});
+    const r = await writeSnapshot(snap, {});
     expect(r.status).toBe(200);
     expect((await readSnapshot({})).pantries[0].name).toBe('Alpha');
   });
-  it('requires PUBLISH_TOKEN when one is configured', async () => {
-    expect((await writeSnapshot(snap, 'wrong', { PUBLISH_TOKEN: 'abc' })).status).toBe(401);
-    expect((await writeSnapshot(snap, 'abc', { PUBLISH_TOKEN: 'abc' })).status).toBe(200);
+  it('accepts an empty list (all foods removed from Find food)', async () => {
+    expect((await writeSnapshot({ pantries: [] }, {})).status).toBe(200);
   });
   it('rejects a bad body', async () => {
-    expect((await writeSnapshot({ nope: 1 }, '', {})).status).toBe(400);
+    expect((await writeSnapshot({ nope: 1 }, {})).status).toBe(400);
   });
   it('uses Supabase REST with the service key when configured', async () => {
     const fetchImpl = vi.fn(async () => ({ ok: true, json: async () => [{ data: { pantries: [] } }] }));
     const env = { SUPABASE_URL: 'https://x.supabase.co/', SUPABASE_SERVICE_ROLE_KEY: 'svc' };
-    await writeSnapshot(snap, '', env, fetchImpl);
+    await writeSnapshot(snap, env, fetchImpl);
     expect(fetchImpl.mock.calls[0][0]).toBe('https://x.supabase.co/rest/v1/snapshots');
     expect(fetchImpl.mock.calls[0][1].headers.apikey).toBe('svc');
     expect(await readSnapshot(env, fetchImpl)).toEqual({ pantries: [] });
