@@ -144,7 +144,7 @@ export default function Community() {
                     </div>
                     {p.km != null && <span className="dist">{p.km.toFixed(1)} km</span>}
                   </header>
-                  {p.next && <p className="when">🗓 Next hand-out <b>{fmtDate(p.next.date)}</b> at <b>{fmtTime(p.next.start)}</b> <span className="muted">({p.next.type})</span></p>}
+                  {p.next && <p className="when">📅 Next hand-out <b>{fmtDate(p.next.date)}</b> at <b>{fmtTime(p.next.start)}</b> <span className="muted">({p.next.type})</span></p>}
                   <ul className="food-chips">
                     {p.foods.slice(0, 8).map((f, i) => (
                       <li key={`${f.name}${i}`} className="food-chip">
