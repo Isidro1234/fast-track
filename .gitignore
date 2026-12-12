@@ -1,0 +1,21 @@
+# dependencies & build output
+node_modules/
+.next/
+out/
+coverage/
+
+# env files (keep the example)
+.env
+.env*.local
+.env.*
+!.env.example
+
+# hosting
+.vercel/
+.netlify/
+
+# hackathon sample data (shared with the team, not ours to publish)
+public/sample/
+
+# local scratch
+*.log
